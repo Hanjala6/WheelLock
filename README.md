@@ -26,7 +26,8 @@ Nothing is installed, nothing keeps running after you exit, and it uses no netwo
 
 ## Download and run
 
-1. Download `WheelLock.exe` from the **[Releases page](../../releases/latest)**.
+1. Download **[`download/WheelLock.exe`](download/WheelLock.exe)** (click it, then the **Download raw file** button). This is the exact build that passed all the tests below.
+   SHA-256: `3fb2d3564c80bab786ba839a7c89d26900aa94ac5949101efd75bf7527802168`
 2. Double-click it. Windows 10/11 may show **"Windows protected your PC"** because the app isn't code-signed. Click **More info → Run anyway**.
 3. Look for the round icon in the tray (click the **^** arrow by the clock if you can't see it).
 
@@ -47,7 +48,7 @@ sudo apt install gcc-mingw-w64-x86-64     # Ubuntu / WSL
 ./build.sh                                # -> dist/WheelLock.exe
 ```
 
-Every push is unit-tested and built automatically by GitHub Actions (`.github/workflows/build.yml`). The built exe can be downloaded from the run's *Artifacts*. The `WheelLock.exe` on the Releases page is the exact build that passed the full test suite.
+Every push is unit-tested and built automatically by GitHub Actions (`.github/workflows/build.yml`). The built exe can be downloaded from the run's *Artifacts*. `download/WheelLock.exe` is the exact build that passed the full test suite.
 
 ## Tests
 

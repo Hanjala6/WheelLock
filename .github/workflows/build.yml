@@ -1,0 +1,33 @@
+name: build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 python3-pil
+
+      - name: Unit tests (decision logic)
+        run: |
+          mkdir -p build
+          gcc -Wall -Wextra -fsanitize=address,undefined -o build/test_logic tests/test_logic.c
+          ./build/test_logic
+
+      - name: Build WheelLock.exe
+        run: ./build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WheelLock
+          path: dist/WheelLock.exe

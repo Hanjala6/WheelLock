@@ -9,5 +9,5 @@ mkdir -p dist build
 [ -f res/wheellock.ico ] || python3 tools/make_icon.py
 "$WINDRES" -I res res/wheellock.rc -O coff -o build/res.o
 "$CC" -O2 -s -Wall -Wextra -municode -mwindows -static \
-      -o dist/WheelLock.exe src/wheellock.c build/res.o -lshell32 -luser32 -lgdi32
+      -o dist/WheelLock.exe src/wheellock.c build/res.o -lshell32 -luser32 -lgdi32 -lcomctl32 -ladvapi32
 echo "built dist/WheelLock.exe ($(stat -c%s dist/WheelLock.exe 2>/dev/null || wc -c < dist/WheelLock.exe) bytes)"

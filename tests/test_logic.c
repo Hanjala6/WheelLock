@@ -146,6 +146,103 @@ int main(void)
       wl_on_wheel(&s, -120);
       CHECK(click(&s, 1150, 5, 5, NULL) == WL_BLOCK_TOGGLED, "R,wheel,R toggles"); }
 
+    /* ---------------- v1.1: left-click trigger, cooldown, delay, fixed steps */
+
+    /* 18. left trigger (swallow_second = 0): nothing is ever consumed */
+    { wl_state s = fresh(); wl_configure(&s, 0, 0, 0);
+      CHECK(click(&s, 1000, 5, 5, &up) == WL_PASS && up == WL_PASS, "left: 1st click passes");
+      CHECK(click(&s, 1150, 5, 5, &up) == WL_PASS_TOGGLED, "left: 2nd click toggles but PASSES");
+      CHECK(up == WL_PASS, "left: 2nd release passes");
+      CHECK(s.mode == WL_DOWN_ONLY, "left: now DOWN only");
+      CHECK(click(&s, 5000, 5, 5, NULL) == WL_PASS && click(&s, 5100, 5, 5, NULL) == WL_PASS_TOGGLED,
+            "left: next double toggles again");
+      CHECK(s.mode == WL_UP_ONLY, "left: now UP only"); }
+
+    /* 19. cooldown: quick triple/quad click can't switch twice */
+    { wl_state s = fresh(); wl_configure(&s, 0, 0, 0); s.toggle_cooldown = 1000;
+      click(&s, 1000, 5, 5, NULL);
+      CHECK(click(&s, 1100, 5, 5, NULL) == WL_PASS_TOGGLED, "cooldown: 1st double toggles");
+      CHECK(click(&s, 1200, 5, 5, NULL) == WL_PASS, "cooldown: 3rd click normal");
+      CHECK(click(&s, 1300, 5, 5, NULL) == WL_PASS, "cooldown: 4th click does NOT toggle again");
+      CHECK(s.mode == WL_DOWN_ONLY, "cooldown: switched only once");
+      click(&s, 2200, 5, 5, NULL);
+      CHECK(click(&s, 2300, 5, 5, NULL) == WL_PASS_TOGGLED, "cooldown over (1.3 s): toggles");
+      CHECK(s.mode == WL_UP_ONLY, "now UP"); }
+
+    /* 20. cooldown also for the right trigger; nothing swallowed while cooling */
+    { wl_state s = fresh(); s.toggle_cooldown = 1000;
+      click(&s, 1000, 5, 5, NULL);
+      CHECK(click(&s, 1100, 5, 5, &up) == WL_BLOCK_TOGGLED && up == WL_BLOCK, "right: toggle swallows");
+      click(&s, 1200, 5, 5, NULL);
+      CHECK(click(&s, 1300, 5, 5, &up) == WL_PASS && up == WL_PASS, "right: cooling -> click passes"); }
+
+    /* 21. input delay: in a locked mode, events inside the delay are dropped */
+    { wl_state s = fresh(); wl_configure(&s, 1, 0, 250); wl_set_mode(&s, WL_DOWN_ONLY);
+      CHECK(wl_on_wheel_t(&s, -120, 1000) == WL_PASS,  "delay: 1st down passes");
+      CHECK(wl_on_wheel_t(&s, -120, 1040) == WL_BLOCK, "delay: +40 ms dropped");
+      CHECK(wl_on_wheel_t(&s, -120, 1249) == WL_BLOCK, "delay: +249 ms dropped");
+      CHECK(wl_on_wheel_t(&s, -120, 1250) == WL_PASS,  "delay: +250 ms passes");
+      CHECK(wl_on_wheel_t(&s,  120, 1600) == WL_BLOCK, "delay: wrong way still blocked");
+      CHECK(wl_on_wheel_t(&s, -120, 1610) == WL_PASS,  "delay: wrong-way event doesn't restart the delay"); }
+
+    /* 22. fixed steps: accepted events become WL_BLOCK_STEP */
+    { wl_state s = fresh(); wl_configure(&s, 1, 1, 300); wl_set_mode(&s, WL_UP_ONLY);
+      CHECK(wl_on_wheel_t(&s, 120, 1000) == WL_BLOCK_STEP, "fixed: 1st up -> step");
+      CHECK(wl_on_wheel_t(&s, 360, 1100) == WL_BLOCK, "fixed: burst inside delay dropped");
+      CHECK(wl_on_wheel_t(&s, -120, 1150) == WL_BLOCK, "fixed: wrong way dropped");
+      CHECK(wl_on_wheel_t(&s, 15, 1300) == WL_BLOCK_STEP, "fixed: tiny hi-res event -> same full step");
+      /* a steady roll of 1 event / 30 ms for 3 s gives one step per 300 ms */
+      int steps = 0;
+      for (uint32_t t = 2000; t < 5000; t += 30) if (wl_on_wheel_t(&s, 120, t) == WL_BLOCK_STEP) steps++;
+      CHECK(steps == 10, "fixed: steady roll = constant speed (10 steps in 3 s)"); }
+
+    /* 23. delay 0 + fixed: every allowed event is a step */
+    { wl_state s = fresh(); wl_configure(&s, 1, 1, 0); wl_set_mode(&s, WL_DOWN_ONLY);
+      CHECK(wl_on_wheel_t(&s, -120, 10) == WL_BLOCK_STEP && wl_on_wheel_t(&s, -120, 10) == WL_BLOCK_STEP,
+            "no delay: each event a step"); }
+
+    /* 23b. delay 0 + fixed: tiny hi-res events add up to one notch per step */
+    { wl_state s = fresh(); wl_configure(&s, 1, 1, 0); wl_set_mode(&s, WL_DOWN_ONLY);
+      int steps = 0;
+      for (int i = 0; i < 60; i++) if (wl_on_wheel_t(&s, -2, (uint32_t)(10 + i)) == WL_BLOCK_STEP) steps++;
+      CHECK(steps == 1, "hi-res: 60 x delta -2 (= 1 notch) -> exactly 1 step, not 60");
+      steps = 0;
+      for (int i = 0; i < 8; i++) if (wl_on_wheel_t(&s, -30, (uint32_t)(100 + i)) == WL_BLOCK_STEP) steps++;
+      CHECK(steps == 2, "hi-res: 8 x delta -30 (= 2 notches) -> 2 steps");
+      CHECK(wl_on_wheel_t(&s, -1200, 200) == WL_BLOCK_STEP && s.accum <= 480, "one huge event: 1 step, backlog capped");
+      wl_set_mode(&s, WL_UP_ONLY);
+      CHECK(wl_on_wheel_t(&s, 60, 300) == WL_BLOCK, "mode change clears the leftover travel"); }
+
+    /* 23c. delay 0 + fixed: leftover travel from an old roll is forgotten */
+    { wl_state s = fresh(); wl_configure(&s, 1, 1, 0); wl_set_mode(&s, WL_DOWN_ONLY);
+      CHECK(wl_on_wheel_t(&s, -100, 1000) == WL_BLOCK, "partial travel (100) no step");
+      CHECK(wl_on_wheel_t(&s, -30, 5000) == WL_BLOCK, "4 s later: old 100 forgotten, 30 alone is no step");
+      CHECK(wl_on_wheel_t(&s, -100, 5100) == WL_BLOCK_STEP, "130 within one roll -> step"); }
+
+    /* 24. NORMAL mode is never touched by delay/fixed */
+    { wl_state s = fresh(); wl_configure(&s, 1, 1, 500);
+      CHECK(wl_on_wheel_t(&s, -120, 1000) == WL_PASS && wl_on_wheel_t(&s, -120, 1001) == WL_PASS &&
+            wl_on_wheel_t(&s, 120, 1002) == WL_PASS, "normal: untouched"); }
+
+    /* 25. switching mode resets the delay so the first scroll after a switch works */
+    { wl_state s = fresh(); wl_configure(&s, 0, 1, 1000); wl_set_mode(&s, WL_DOWN_ONLY);
+      CHECK(wl_on_wheel_t(&s, -120, 1000) == WL_BLOCK_STEP, "step before switch");
+      click(&s, 1100, 5, 5, NULL); click(&s, 1200, 5, 5, NULL);   /* -> UP only */
+      CHECK(s.mode == WL_UP_ONLY, "switched");
+      CHECK(wl_on_wheel_t(&s, 120, 1300) == WL_BLOCK_STEP, "first step after switch not delayed"); }
+
+    /* 26. changing the trigger forgets a half-done double-click */
+    { wl_state s = fresh();
+      click(&s, 1000, 5, 5, NULL);
+      wl_configure(&s, 0, 0, 0);
+      CHECK(click(&s, 1100, 5, 5, NULL) == WL_PASS, "trigger change: no toggle from old half-pair"); }
+
+    /* 27. delay timer wrap-around */
+    { wl_state s = fresh(); wl_configure(&s, 1, 1, 300); wl_set_mode(&s, WL_DOWN_ONLY);
+      CHECK(wl_on_wheel_t(&s, -120, 0xFFFFFF00u) == WL_BLOCK_STEP, "wrap: step");
+      CHECK(wl_on_wheel_t(&s, -120, 0x00000010u) == WL_BLOCK, "wrap: 272 ms later dropped");
+      CHECK(wl_on_wheel_t(&s, -120, 0x00000040u) == WL_BLOCK_STEP, "wrap: 320 ms later step"); }
+
     /* 14. random fuzz: invariants hold for 200k random events */
     { wl_state s = fresh(); uint32_t t = 0; srand(12345);
       int pending_swallow = 0, bad = 0;

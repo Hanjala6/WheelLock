@@ -91,7 +91,10 @@ static void open_std_menu(HWND h)
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
-    case WM_MOUSEWHEEL:  logf_("WHEEL %d", (short)HIWORD(wp)); return 0;
+    case WM_MOUSEWHEEL:
+        logf_("WHEEL %d", (short)HIWORD(wp));
+        if (LOWORD(wp) & (MK_CONTROL | MK_SHIFT)) logf_("WHEEL_MK ctrl=%d shift=%d", !!(LOWORD(wp) & MK_CONTROL), !!(LOWORD(wp) & MK_SHIFT));
+        return 0;
     case WM_MOUSEHWHEEL: logf_("HWHEEL %d", (short)HIWORD(wp)); return 0;
     case WM_RBUTTONDOWN: logf_("RDOWN"); return 0;
     case WM_RBUTTONUP:   logf_("RUP"); break;   /* DefWindowProc raises WM_CONTEXTMENU */

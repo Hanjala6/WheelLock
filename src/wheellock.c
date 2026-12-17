@@ -1,25 +1,27 @@
 /*
- * WheelLock - lock the mouse wheel to one direction with a double right-click.
+ * WheelLock - fix a flickering mouse wheel on Windows.
  *
- * For mice whose scroll wheel "flickers" (sends random up events while you
- * scroll down, or the other way round).
+ *   Start WheelLock        -> nothing changes yet, mouse works normally
+ *   Double LEFT-click      -> wheel scrolls DOWN only   (left double-clicks
+ *   Double LEFT-click      -> wheel scrolls UP only      still work as usual)
+ *   While locked, every scroll step has the same size and extra wheel input
+ *   inside the "delay" is ignored, so the page never jumps too far or too little.
+ *   Tray icon              -> Settings / Normal / Down only / Up only / Exit
+ *   Run it again           -> opens Settings ("--quit" stops it silently)
  *
- *   Start WheelLock      -> nothing changes yet, mouse works normally
- *   Double right-click   -> wheel scrolls DOWN only
- *   Double right-click   -> wheel scrolls UP only   (and so on, toggling)
- *   Tray icon menu       -> Normal / Down only / Up only / Exit
- *   Run it again         -> asks if you want to stop it ("--quit" stops silently)
- *
- * Only the mouse wheel is filtered. Clicks, movement, side buttons and the
- * keyboard are never touched (except the 2nd click of a double right-click,
- * which is consumed so apps don't get a second right-click).
+ * Settings (HKCU\Software\WheelLock): trigger button, fixed step on/off,
+ * step size in wheel notches ("Standard" = about 4/5 of the screen), delay.
  *
  * Threads:
  *   hook thread - owns the low-level mouse hook and the decision state. It does
  *                 nothing else, so Windows never finds it slow (a slow hook is
  *                 silently removed). It also re-installs the hook every 30 s and
  *                 after resume from sleep, in case Windows dropped it anyway.
- *   main thread - tray icon, on-screen label, closing a leftover context menu.
+ *   step thread - sends the fixed-size scroll steps (SendInput). Separate so a
+ *                 busy UI (e.g. Explorer hung, which blocks the tray icon
+ *                 update) can never delay or bunch up scrolling.
+ *   main thread - tray icon, settings window, on-screen label, closing a
+ *                 leftover context menu.
  *
  * Build: see build.sh (MinGW-w64).
  */
@@ -35,54 +37,100 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <commctrl.h>
 #include "wheel_logic.h"
 
 #define APP_NAME    L"WheelLock"
+#define APP_VERSION L"1.1.0"
 #define WND_CLASS   L"WheelLock_MainWindow_v1"
 #define OSD_CLASS   L"WheelLock_OSD_v1"
+#define SET_CLASS   L"WheelLock_Settings_v1"
 #define MUTEX_NAME  L"Local\\WheelLock_SingleInstance_v1"
+#define REG_KEY     L"Software\\WheelLock"
 
-#define WM_TRAY         (WM_APP + 1)   /* tray icon -> main window            */
-#define WM_WL_TOGGLED   (WM_APP + 2)   /* hook thread -> main, wParam = mode  */
-#define WM_WL_SETMODE   (WM_APP + 3)   /* main -> hook thread, wParam = mode  */
-#define WM_WL_REHOOK    (WM_APP + 4)   /* main -> hook thread                 */
-#define WM_WL_MODESET   (WM_APP + 5)   /* hook thread -> main: menu change applied */
+#define WM_TRAY         (WM_APP + 1)   /* tray icon -> main window                     */
+#define WM_WL_TOGGLED   (WM_APP + 2)   /* hook -> main: wp = mode | 0x100 if swallowed  */
+#define WM_WL_SETMODE   (WM_APP + 3)   /* main -> hook: wp = mode                       */
+#define WM_WL_REHOOK    (WM_APP + 4)   /* main -> hook                                  */
+#define WM_WL_MODESET   (WM_APP + 5)   /* hook -> main: tray/settings choice applied    */
+#define WM_WL_CONFIG    (WM_APP + 6)   /* main -> hook: wp = right|fixed<<1, lp = delay */
+#define WM_WL_STEP      (WM_APP + 7)   /* hook -> step thread: wp = 1 up, lp = tick     */
+#define WM_WL_SHOWSET   (WM_APP + 8)   /* 2nd launch -> main: open settings             */
 #define ID_TRAY         1
 #define IDM_NORMAL      101
 #define IDM_DOWN        102
 #define IDM_UP          103
 #define IDM_EXIT        104
+#define IDM_SETTINGS    105
 #define TIMER_OSD_HIDE  1
 #define TIMER_MENU_FIX  2
 #define IDI_APPICON     1
 
-#define REHOOK_MS       30000   /* re-install hook this often                  */
-#define MENU_POLL_MS    50      /* look for a leftover menu this often...      */
-#define MENU_POLL_MAX   12      /* ...for about 600 ms after a toggle          */
+#define IDC_TRIG_LEFT   201
+#define IDC_TRIG_RIGHT  202
+#define IDC_FIXED       203
+#define IDC_AMOUNT      204
+#define IDC_AMOUNT_VAL  205
+#define IDC_AMOUNT_HINT 206
+#define IDC_STANDARD    207
+#define IDC_DELAY       208
+#define IDC_DELAY_VAL   209
+#define IDC_MODE_N      210
+#define IDC_MODE_D      211
+#define IDC_MODE_U      212
+#define IDC_EXITAPP     213
+
+#define REHOOK_MS       30000   /* re-install hook this often                    */
+#define MENU_POLL_MS    50      /* look for a leftover menu this often...        */
+#define MENU_POLL_MAX   12      /* ...for about 600 ms after a toggle            */
+#define TOGGLE_COOLDOWN 1000    /* ms after a switch during which none can follow */
+#define NOTCH_MIN       1
+#define NOTCH_MAX       40
+#define DELAY_STEP      25      /* delay slider: 0..1500 ms in 25 ms steps       */
+#define DELAY_MAX       1500
+#define INJECT_TAG      ((ULONG_PTR)0x574C4B31)   /* "WLK1": marks our own steps */
+#define STEP_MAX_AGE    500     /* a step that couldn't be sent within this is dropped */
+
+typedef struct {
+    DWORD trigger_right;   /* 0 = double LEFT-click switches, 1 = double RIGHT-click */
+    DWORD fixed;           /* 1 = every step has the same size                       */
+    DWORD notches;         /* step size in wheel notches                             */
+    DWORD delay_ms;        /* min time between steps                                 */
+} wl_config;
 
 static HINSTANCE g_inst;
 static HWND      g_hwnd;
 static HWND      g_osd;
+static HWND      g_set;               /* settings window, NULL when closed */
 static HICON     g_icons[3];
-static HFONT     g_font;
+static HFONT     g_font;              /* on-screen label */
+static HFONT     g_ui_font;           /* settings window */
+static int       g_dpi = 96;
 static UINT      g_msg_taskbar_created;
 static wchar_t   g_osd_text[160];
 static COLORREF  g_osd_bg = RGB(51, 65, 85);
 static HANDLE    g_log = INVALID_HANDLE_VALUE;   /* only if WHEELLOCK_LOG is set */
+static wl_config g_cfg;
 
 /* hook thread only */
 static HHOOK     g_hook;
 static wl_state  g_state;
+static int       g_hook_trigger_right;
 /* shared */
 static DWORD          g_hook_tid;
 static HANDLE         g_hook_thread;
+static DWORD          g_step_tid;
+static HANDLE         g_step_thread;
+static volatile LONG  g_notches = 6; /* step size, written by main, read by step thread */
 static volatile LONG  g_press_seq;   /* +1 for every button press we let through */
 /* main thread only */
 static wl_mode   g_mode = WL_NORMAL; /* copy of the mode, for display */
-static HANDLE    g_mutex;            /* single-instance lock */
+static HANDLE    g_mutex;
 static int       g_menu_polls;
 static LONG      g_menu_seq;
 static DWORD     g_cancel_tick;
+
+#define S(v) MulDiv((v), g_dpi, 96)
 
 /* Optional diagnostics: set environment variable WHEELLOCK_LOG=C:\path\file.txt */
 static void dbg(const char *text)
@@ -112,6 +160,99 @@ static COLORREF mode_color(wl_mode m)
     }
 }
 
+/* ------------------------------------------------------------- settings */
+
+/* Chrome/Edge scroll 100 px (CSS) per notch at the default 3 lines/notch. */
+static UINT wheel_lines(void)
+{
+    UINT lines = 3;
+    if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0) || lines == 0) lines = 3;
+    return lines;
+}
+
+static int screen_css_height(void)
+{
+    int h = GetSystemMetrics(SM_CYSCREEN);
+    return MulDiv(h, 96, g_dpi > 0 ? g_dpi : 96);
+}
+
+/* notches needed for about 4/5 of the screen height in a browser */
+static int standard_notches(void)
+{
+    UINT lines = wheel_lines();
+    if (lines == WHEEL_PAGESCROLL) return 1;                /* 1 notch = 1 page */
+    int px_per_notch = (int)(100 * lines / 3);              /* CSS px           */
+    if (px_per_notch < 1) px_per_notch = 1;
+    int n = (screen_css_height() * 4 / 5 + px_per_notch / 2) / px_per_notch;
+    if (n < NOTCH_MIN) n = NOTCH_MIN;
+    if (n > NOTCH_MAX) n = NOTCH_MAX;
+    return n;
+}
+
+static int screen_percent(int notches)
+{
+    UINT lines = wheel_lines();
+    if (lines == WHEEL_PAGESCROLL) return notches * 100;
+    int px = notches * (int)(100 * lines / 3);
+    int h = screen_css_height();
+    return h > 0 ? (px * 100 + h / 2) / h : 0;
+}
+
+static void config_defaults(wl_config *c)
+{
+    c->trigger_right = 0;          /* user asked for double LEFT-click */
+    c->fixed = 1;
+    c->notches = (DWORD)standard_notches();
+    c->delay_ms = 250;
+}
+
+static DWORD reg_get(HKEY k, const wchar_t *name, DWORD def)
+{
+    DWORD v = 0, type = 0, size = sizeof(v);
+    if (RegQueryValueExW(k, name, NULL, &type, (BYTE *)&v, &size) == ERROR_SUCCESS &&
+        type == REG_DWORD && size == sizeof(v))
+        return v;
+    return def;
+}
+
+/* returns FALSE if nothing was saved yet (first run) */
+static BOOL config_load(wl_config *c)
+{
+    config_defaults(c);
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_KEY, 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return FALSE;
+    c->trigger_right = reg_get(k, L"TriggerRight", c->trigger_right) ? 1 : 0;
+    c->fixed         = reg_get(k, L"FixedStep", c->fixed) ? 1 : 0;
+    c->notches       = reg_get(k, L"StepNotches", c->notches);
+    c->delay_ms      = reg_get(k, L"DelayMs", c->delay_ms);
+    RegCloseKey(k);
+    if (c->notches < NOTCH_MIN) c->notches = NOTCH_MIN;
+    if (c->notches > NOTCH_MAX) c->notches = NOTCH_MAX;
+    if (c->delay_ms > DELAY_MAX) c->delay_ms = DELAY_MAX;
+    c->delay_ms = (c->delay_ms + DELAY_STEP / 2) / DELAY_STEP * DELAY_STEP;
+    return TRUE;
+}
+
+static void config_save(const wl_config *c)
+{
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_KEY, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS)
+        return;
+    RegSetValueExW(k, L"TriggerRight", 0, REG_DWORD, (const BYTE *)&c->trigger_right, sizeof(DWORD));
+    RegSetValueExW(k, L"FixedStep",    0, REG_DWORD, (const BYTE *)&c->fixed,         sizeof(DWORD));
+    RegSetValueExW(k, L"StepNotches",  0, REG_DWORD, (const BYTE *)&c->notches,       sizeof(DWORD));
+    RegSetValueExW(k, L"DelayMs",      0, REG_DWORD, (const BYTE *)&c->delay_ms,      sizeof(DWORD));
+    RegCloseKey(k);
+}
+
+static void config_push(void)
+{
+    InterlockedExchange(&g_notches, (LONG)g_cfg.notches);
+    PostThreadMessageW(g_hook_tid, WM_WL_CONFIG,
+                       (WPARAM)(g_cfg.trigger_right | (g_cfg.fixed << 1)), (LPARAM)g_cfg.delay_ms);
+}
+
 /* ------------------------------------------------------- hook (own thread) */
 
 static LRESULT CALLBACK mouse_hook(int code, WPARAM wp, LPARAM lp)
@@ -120,29 +261,48 @@ static LRESULT CALLBACK mouse_hook(int code, WPARAM wp, LPARAM lp)
         const MSLLHOOKSTRUCT *m = (const MSLLHOOKSTRUCT *)lp;
         uint32_t t = m->time ? (uint32_t)m->time : (uint32_t)GetTickCount();
         switch (wp) {
+        case WM_LBUTTONDOWN:
         case WM_RBUTTONDOWN:
-            if (wl_on_rdown(&g_state, t, m->pt.x, m->pt.y) == WL_BLOCK_TOGGLED) {
-                /* lParam = click count *before* this toggle, so the main thread
-                 * can tell if the user clicks again afterwards */
-                PostMessageW(g_hwnd, WM_WL_TOGGLED, (WPARAM)g_state.mode, (LPARAM)g_press_seq);
-                return 1;                       /* swallow 2nd press */
+            if ((wp == WM_RBUTTONDOWN) == (g_hook_trigger_right != 0)) {
+                wl_result r = wl_on_tdown(&g_state, t, m->pt.x, m->pt.y);
+                if (r == WL_BLOCK_TOGGLED) {
+                    /* lParam = click count before this toggle, so the main
+                     * thread can tell if the user clicks again afterwards */
+                    PostMessageW(g_hwnd, WM_WL_TOGGLED, (WPARAM)g_state.mode | 0x100, (LPARAM)g_press_seq);
+                    return 1;                   /* swallow 2nd right press */
+                }
+                if (r == WL_PASS_TOGGLED)
+                    PostMessageW(g_hwnd, WM_WL_TOGGLED, (WPARAM)g_state.mode, (LPARAM)g_press_seq);
+            } else {
+                wl_on_other_button(&g_state);   /* R, L, R is not a double */
             }
             InterlockedIncrement(&g_press_seq);
             break;
+        case WM_LBUTTONUP:
         case WM_RBUTTONUP:
-            if (wl_on_rup(&g_state) == WL_BLOCK)
+            if ((wp == WM_RBUTTONUP) == (g_hook_trigger_right != 0) &&
+                wl_on_tup(&g_state) == WL_BLOCK)
                 return 1;                       /* swallow its release */
             break;
-        case WM_LBUTTONDOWN:
         case WM_MBUTTONDOWN:
         case WM_XBUTTONDOWN:
-            wl_on_other_button(&g_state);       /* R, L, R is not a double */
+            wl_on_other_button(&g_state);
             InterlockedIncrement(&g_press_seq);
             break;
-        case WM_MOUSEWHEEL:
-            if (wl_on_wheel(&g_state, (short)HIWORD(m->mouseData)) == WL_BLOCK)
-                return 1;                       /* drop wrong-way scroll */
+        case WM_MOUSEWHEEL: {
+            if (m->dwExtraInfo == INJECT_TAG) break;     /* our own fixed step */
+            /* Ctrl/Shift/Alt + wheel (zoom, sideways scroll, ...) is left alone */
+            if ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) |
+                 GetAsyncKeyState(VK_MENU)) & 0x8000) break;
+            int delta = (short)HIWORD(m->mouseData);
+            wl_result r = wl_on_wheel_t(&g_state, delta, t);
+            if (r == WL_BLOCK) return 1;                 /* wrong way / too soon */
+            if (r == WL_BLOCK_STEP) {
+                PostThreadMessageW(g_step_tid, WM_WL_STEP, delta > 0 ? 1 : 0, (LPARAM)GetTickCount());
+                return 1;                                /* replaced by a fixed step */
+            }
             break;
+        }
         default:
             break;
         }
@@ -183,12 +343,52 @@ static DWORD WINAPI hook_thread_proc(LPVOID arg)
             wl_set_mode(&g_state, (wl_mode)msg.wParam);
             PostMessageW(g_hwnd, WM_WL_MODESET, msg.wParam, 0);   /* confirm */
             break;
+        case WM_WL_CONFIG:
+            g_hook_trigger_right = (int)(msg.wParam & 1);
+            wl_configure(&g_state, g_hook_trigger_right, (int)((msg.wParam >> 1) & 1),
+                         (uint32_t)msg.lParam);
+            break;
         default:
             break;
         }
     }
     if (tmr) KillTimer(NULL, tmr);
     if (g_hook) { UnhookWindowsHookEx(g_hook); g_hook = NULL; }
+    return 0;
+}
+
+/* ------------------------------------------------ fixed-size scroll steps */
+
+static void inject_step(int up)
+{
+    INPUT in[NOTCH_MAX];
+    int n = (int)g_notches;
+    if (n < NOTCH_MIN) n = NOTCH_MIN;
+    if (n > NOTCH_MAX) n = NOTCH_MAX;
+    ZeroMemory(in, sizeof(in));
+    for (int i = 0; i < n; i++) {
+        in[i].type = INPUT_MOUSE;
+        in[i].mi.dwFlags = MOUSEEVENTF_WHEEL;
+        in[i].mi.mouseData = up ? (DWORD)WHEEL_DELTA : (DWORD)(-WHEEL_DELTA);
+        in[i].mi.dwExtraInfo = INJECT_TAG;
+    }
+    SendInput((UINT)n, in, sizeof(INPUT));
+}
+
+static DWORD WINAPI step_thread_proc(LPVOID arg)
+{
+    MSG msg;
+    PeekMessageW(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);   /* create queue */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    SetEvent((HANDLE)arg);
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message != WM_WL_STEP) continue;
+        if (GetTickCount() - (DWORD)msg.lParam > STEP_MAX_AGE) {   /* never a late burst */
+            dbg("step dropped: too late");
+            continue;
+        }
+        inject_step((int)msg.wParam);
+    }
     return 0;
 }
 
@@ -277,7 +477,8 @@ static void tray_set(DWORD op)
     lstrcatW(nid.szTip, g_mode == WL_DOWN_ONLY ? L"DOWN only" :
                         g_mode == WL_UP_ONLY   ? L"UP only"   :
                                                  L"normal");
-    lstrcatW(nid.szTip, L"\nDouble right-click to switch");
+    lstrcatW(nid.szTip, g_cfg.trigger_right ? L"\nDouble right-click to switch"
+                                            : L"\nDouble left-click to switch");
     if (!Shell_NotifyIconW(op, &nid) && op == NIM_MODIFY)
         Shell_NotifyIconW(NIM_ADD, &nid);
 }
@@ -359,6 +560,7 @@ static LRESULT CALLBACK osd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 /* ------------------------------------------- leftover context-menu fixer */
+/* Only used with the RIGHT-click trigger: its 1st click may open a menu. */
 
 static BOOL modifier_held(void)
 {
@@ -384,11 +586,9 @@ static void send_escape_if_safe(void)
     dbg("menu-fix: Esc sent");
 }
 
-/* After a double right-click the 1st click may have opened a context menu.
- * For ~600 ms we look for a real menu on the foreground window and close it:
- * first politely with WM_CANCELMODE (no keystroke), then Esc only if needed.
- * We stop at once if the user presses any mouse button again.
- * Returns TRUE to keep polling. */
+/* For ~600 ms after a right-click switch, look for a real menu on the
+ * foreground window and close it with WM_CANCELMODE (no keystroke). Stops at
+ * once if the user presses any mouse button again. Returns TRUE to keep going. */
 static BOOL menu_fix_step(void)
 {
     char buf[160];
@@ -431,14 +631,186 @@ static BOOL menu_fix_step(void)
     return TRUE;
 }
 
-/* ------------------------------------------------------------ main window */
+/* ------------------------------------------------------- settings window */
 
-/* Tray menu choice: the hook thread applies it and confirms with
- * WM_WL_MODESET, so what we display is always what is really filtering. */
+static HWND ctl(HWND parent, const wchar_t *cls, const wchar_t *text, DWORD style,
+                int x, int y, int w, int h, int id)
+{
+    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+                             S(x), S(y), S(w), S(h), parent, (HMENU)(INT_PTR)id, g_inst, NULL);
+    if (c) SendMessageW(c, WM_SETFONT, (WPARAM)g_ui_font, FALSE);
+    return c;
+}
+
+static void settings_update_labels(void)
+{
+    if (!g_set) return;
+    wchar_t buf[128];
+    wsprintfW(buf, L"%u notch%s", (unsigned)g_cfg.notches, g_cfg.notches == 1 ? L"" : L"es");
+    SetDlgItemTextW(g_set, IDC_AMOUNT_VAL, buf);
+    if (wheel_lines() == WHEEL_PAGESCROLL)
+        wsprintfW(buf, L"= %u page(s) per step (Windows is set to scroll a page per notch)",
+                  (unsigned)g_cfg.notches);
+    else
+        wsprintfW(buf, L"\x2248 %d%% of the screen per step in Chrome/Edge (other apps vary)",
+                  screen_percent((int)g_cfg.notches));
+    SetDlgItemTextW(g_set, IDC_AMOUNT_HINT, buf);
+    if (g_cfg.delay_ms == 0) lstrcpyW(buf, L"off");
+    else wsprintfW(buf, L"%u ms", (unsigned)g_cfg.delay_ms);
+    SetDlgItemTextW(g_set, IDC_DELAY_VAL, buf);
+    BOOL fixed = g_cfg.fixed != 0;
+    EnableWindow(GetDlgItem(g_set, IDC_AMOUNT), fixed);
+    EnableWindow(GetDlgItem(g_set, IDC_AMOUNT_VAL), fixed);
+    EnableWindow(GetDlgItem(g_set, IDC_AMOUNT_HINT), fixed);
+    EnableWindow(GetDlgItem(g_set, IDC_STANDARD), fixed);
+}
+
+static void settings_sync(void)
+{
+    if (!g_set) return;
+    CheckRadioButton(g_set, IDC_TRIG_LEFT, IDC_TRIG_RIGHT,
+                     g_cfg.trigger_right ? IDC_TRIG_RIGHT : IDC_TRIG_LEFT);
+    CheckDlgButton(g_set, IDC_FIXED, g_cfg.fixed ? BST_CHECKED : BST_UNCHECKED);
+    SendDlgItemMessageW(g_set, IDC_AMOUNT, TBM_SETPOS, TRUE, (LPARAM)g_cfg.notches);
+    SendDlgItemMessageW(g_set, IDC_DELAY, TBM_SETPOS, TRUE, (LPARAM)(g_cfg.delay_ms / DELAY_STEP));
+    CheckRadioButton(g_set, IDC_MODE_N, IDC_MODE_U,
+                     g_mode == WL_DOWN_ONLY ? IDC_MODE_D : g_mode == WL_UP_ONLY ? IDC_MODE_U : IDC_MODE_N);
+    settings_update_labels();
+}
+
+static void config_changed(void)
+{
+    config_save(&g_cfg);
+    config_push();
+    tray_set(NIM_MODIFY);
+    settings_update_labels();
+}
+
 static void apply_mode(wl_mode m)
 {
+    /* the hook thread applies it and confirms with WM_WL_MODESET, so what we
+     * display is always what is really filtering */
     PostThreadMessageW(g_hook_tid, WM_WL_SETMODE, (WPARAM)m, 0);
 }
+
+static LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE: {
+        g_set = hwnd;
+        const DWORD grp = WS_GROUP | WS_TABSTOP;
+        ctl(hwnd, L"BUTTON", L"Switch scroll mode with", BS_GROUPBOX, 12, 8, 456, 76, 0);
+        ctl(hwnd, L"BUTTON", L"Double LEFT-click   (your double-clicks still work as usual)",
+            BS_AUTORADIOBUTTON | grp, 26, 30, 430, 22, IDC_TRIG_LEFT);
+        ctl(hwnd, L"BUTTON", L"Double RIGHT-click   (the 2nd right-click is used up)",
+            BS_AUTORADIOBUTTON, 26, 54, 430, 22, IDC_TRIG_RIGHT);
+
+        ctl(hwnd, L"BUTTON", L"Scrolling while locked (Down only / Up only)", BS_GROUPBOX, 12, 92, 456, 214, 0);
+        ctl(hwnd, L"BUTTON", L"Fixed scroll amount \x2014 every step is exactly the same size",
+            BS_AUTOCHECKBOX | grp, 26, 114, 430, 22, IDC_FIXED);
+        ctl(hwnd, L"STATIC", L"Amount per step:", SS_LEFT, 26, 148, 120, 20, 0);
+        HWND a = ctl(hwnd, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | grp, 146, 142, 218, 30, IDC_AMOUNT);
+        SendMessageW(a, TBM_SETRANGE, TRUE, MAKELPARAM(NOTCH_MIN, NOTCH_MAX));
+        SendMessageW(a, TBM_SETTICFREQ, 5, 0);
+        SendMessageW(a, TBM_SETPAGESIZE, 0, 5);
+        ctl(hwnd, L"STATIC", L"", SS_LEFT, 370, 148, 92, 20, IDC_AMOUNT_VAL);
+        ctl(hwnd, L"STATIC", L"", SS_LEFT, 26, 176, 436, 20, IDC_AMOUNT_HINT);
+        ctl(hwnd, L"BUTTON", L"Standard  (\x2248 4/5 of the screen)", BS_PUSHBUTTON | grp,
+            26, 200, 220, 28, IDC_STANDARD);
+        ctl(hwnd, L"STATIC", L"Delay between steps:", SS_LEFT, 26, 246, 120, 20, 0);
+        HWND d = ctl(hwnd, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | grp, 146, 240, 218, 30, IDC_DELAY);
+        SendMessageW(d, TBM_SETRANGE, TRUE, MAKELPARAM(0, DELAY_MAX / DELAY_STEP));
+        SendMessageW(d, TBM_SETTICFREQ, 4, 0);
+        SendMessageW(d, TBM_SETPAGESIZE, 0, 4);
+        ctl(hwnd, L"STATIC", L"", SS_LEFT, 370, 246, 92, 20, IDC_DELAY_VAL);
+        ctl(hwnd, L"STATIC", L"Extra wheel input inside the delay is ignored, so one roll = one step.",
+            SS_LEFT, 26, 276, 436, 20, 0);
+
+        ctl(hwnd, L"BUTTON", L"Mode now", BS_GROUPBOX, 12, 314, 456, 54, 0);
+        ctl(hwnd, L"BUTTON", L"Normal", BS_AUTORADIOBUTTON | grp, 26, 336, 120, 22, IDC_MODE_N);
+        ctl(hwnd, L"BUTTON", L"\x25BC Down only", BS_AUTORADIOBUTTON, 160, 336, 140, 22, IDC_MODE_D);
+        ctl(hwnd, L"BUTTON", L"\x25B2 Up only", BS_AUTORADIOBUTTON, 314, 336, 140, 22, IDC_MODE_U);
+
+        ctl(hwnd, L"BUTTON", L"Exit WheelLock", BS_PUSHBUTTON | grp, 12, 380, 140, 30, IDC_EXITAPP);
+        ctl(hwnd, L"BUTTON", L"Close", BS_DEFPUSHBUTTON | WS_TABSTOP, 368, 380, 100, 30, IDCANCEL);
+        settings_sync();
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:          /* plain window-coloured background */
+        SetBkColor((HDC)wp, GetSysColor(COLOR_WINDOW));
+        return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+    case WM_HSCROLL: {
+        HWND tb = (HWND)lp;
+        int pos = (int)SendMessageW(tb, TBM_GETPOS, 0, 0);
+        int id = GetDlgCtrlID(tb);
+        if (id == IDC_AMOUNT && (DWORD)pos != g_cfg.notches) {
+            g_cfg.notches = (DWORD)pos;
+            config_changed();
+        } else if (id == IDC_DELAY && (DWORD)(pos * DELAY_STEP) != g_cfg.delay_ms) {
+            g_cfg.delay_ms = (DWORD)(pos * DELAY_STEP);
+            config_changed();
+        }
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDC_TRIG_LEFT:  g_cfg.trigger_right = 0; config_changed(); break;
+        case IDC_TRIG_RIGHT: g_cfg.trigger_right = 1; config_changed(); break;
+        case IDC_FIXED:
+            g_cfg.fixed = IsDlgButtonChecked(hwnd, IDC_FIXED) == BST_CHECKED;
+            config_changed();
+            break;
+        case IDC_STANDARD:
+            g_cfg.notches = (DWORD)standard_notches();
+            SendDlgItemMessageW(hwnd, IDC_AMOUNT, TBM_SETPOS, TRUE, (LPARAM)g_cfg.notches);
+            config_changed();
+            break;
+        case IDC_MODE_N: apply_mode(WL_NORMAL);    break;
+        case IDC_MODE_D: apply_mode(WL_DOWN_ONLY); break;
+        case IDC_MODE_U: apply_mode(WL_UP_ONLY);   break;
+        case IDC_EXITAPP: DestroyWindow(g_hwnd);   break;
+        case IDOK:
+        case IDCANCEL:   DestroyWindow(hwnd);      break;
+        }
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        g_set = NULL;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void settings_open(void)
+{
+    if (g_set) {
+        ShowWindow(g_set, SW_RESTORE);
+        SetForegroundWindow(g_set);
+        return;
+    }
+    RECT r = { 0, 0, S(480), S(422) };
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    AdjustWindowRectEx(&r, style, FALSE, 0);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    POINT pt;
+    GetCursorPos(&pt);
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    int x = 100, y = 100;
+    if (GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi)) {
+        x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2;
+        y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - h) / 2;
+    }
+    HWND s = CreateWindowExW(0, SET_CLASS, L"WheelLock settings", style,
+                             x, y, w, h, NULL, NULL, g_inst, NULL);
+    if (!s) return;
+    ShowWindow(s, SW_SHOW);
+    SetForegroundWindow(s);
+}
+
+/* ------------------------------------------------------------ main window */
 
 static void show_tray_menu(HWND hwnd)
 {
@@ -449,15 +821,27 @@ static void show_tray_menu(HWND hwnd)
     wl_mode cur = g_mode;
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, mode_label(cur));
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, IDM_SETTINGS, L"Settings\x2026");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (cur == WL_NORMAL    ? MF_CHECKED : 0), IDM_NORMAL, L"Normal scrolling (both ways)");
     AppendMenuW(m, MF_STRING | (cur == WL_DOWN_ONLY ? MF_CHECKED : 0), IDM_DOWN,   L"Down only");
     AppendMenuW(m, MF_STRING | (cur == WL_UP_ONLY   ? MF_CHECKED : 0), IDM_UP,     L"Up only");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit WheelLock");
+    SetMenuDefaultItem(m, IDM_SETTINGS, FALSE);
     SetForegroundWindow(hwnd);
     TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RIGHTALIGN, pt.x, pt.y, 0, hwnd, NULL);
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(m);
+}
+
+static void show_mode(void)
+{
+    tray_set(NIM_MODIFY);
+    osd_show(mode_label(g_mode), mode_color(g_mode), 1300);
+    if (g_set)
+        CheckRadioButton(g_set, IDC_MODE_N, IDC_MODE_U,
+                         g_mode == WL_DOWN_ONLY ? IDC_MODE_D : g_mode == WL_UP_ONLY ? IDC_MODE_U : IDC_MODE_N);
 }
 
 static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -468,19 +852,22 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     switch (msg) {
     case WM_WL_TOGGLED:
-        g_menu_seq = (LONG)lp;           /* snapshot first, from the hook itself */
-        g_menu_polls = 0;
-        g_cancel_tick = 0;
-        g_mode = (wl_mode)wp;
+        g_mode = (wl_mode)(wp & 0xFF);
         dbg(g_mode == WL_DOWN_ONLY ? "toggle: DOWN only" : "toggle: UP only");
-        tray_set(NIM_MODIFY);
-        osd_show(mode_label(g_mode), mode_color(g_mode), 1300);
-        SetTimer(hwnd, TIMER_MENU_FIX, MENU_POLL_MS, NULL);
+        if (wp & 0x100) {                /* right-click switch: watch for a menu */
+            g_menu_seq = (LONG)lp;
+            g_menu_polls = 0;
+            g_cancel_tick = 0;
+            SetTimer(hwnd, TIMER_MENU_FIX, MENU_POLL_MS, NULL);
+        }
+        show_mode();
         return 0;
-    case WM_WL_MODESET:                  /* tray-menu choice, now in effect */
+    case WM_WL_MODESET:                  /* tray/settings choice, now in effect */
         g_mode = (wl_mode)wp;
-        tray_set(NIM_MODIFY);
-        osd_show(mode_label(g_mode), mode_color(g_mode), 1300);
+        show_mode();
+        return 0;
+    case WM_WL_SHOWSET:
+        settings_open();
         return 0;
     case WM_TIMER:
         if (wp == TIMER_OSD_HIDE) {
@@ -494,29 +881,40 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND)
             PostThreadMessageW(g_hook_tid, WM_WL_REHOOK, 0, 0);
         return TRUE;
+    case WM_SETTINGCHANGE:               /* wheel-lines or DPI may have changed */
+        settings_update_labels();
+        return 0;
     case WM_TRAY:
         if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU)
             show_tray_menu(hwnd);
         else if (LOWORD(lp) == WM_LBUTTONUP)
-            osd_show(mode_label(g_mode), mode_color(g_mode), 1300);
+            settings_open();
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
-        case IDM_NORMAL: apply_mode(WL_NORMAL);          break;
-        case IDM_DOWN:   apply_mode(WL_DOWN_ONLY);       break;
-        case IDM_UP:     apply_mode(WL_UP_ONLY);         break;
-        case IDM_EXIT:   DestroyWindow(hwnd);            break;
+        case IDM_SETTINGS: settings_open();           break;
+        case IDM_NORMAL:   apply_mode(WL_NORMAL);     break;
+        case IDM_DOWN:     apply_mode(WL_DOWN_ONLY);  break;
+        case IDM_UP:       apply_mode(WL_UP_ONLY);    break;
+        case IDM_EXIT:     DestroyWindow(hwnd);       break;
         }
         return 0;
     case WM_DESTROY:
         /* release the single-instance lock first, so a relaunch right after
          * Exit starts normally instead of finding this dying copy */
         if (g_mutex) { CloseHandle(g_mutex); g_mutex = NULL; }
+        if (g_set) DestroyWindow(g_set);
         if (g_hook_thread) {
             PostThreadMessageW(g_hook_tid, WM_QUIT, 0, 0);
             WaitForSingleObject(g_hook_thread, 2000);
             CloseHandle(g_hook_thread);
             g_hook_thread = NULL;
+        }
+        if (g_step_thread) {
+            PostThreadMessageW(g_step_tid, WM_QUIT, 0, 0);
+            WaitForSingleObject(g_step_thread, 2000);
+            CloseHandle(g_step_thread);
+            g_step_thread = NULL;
         }
         tray_remove();
         PostQuitMessage(0);
@@ -561,7 +959,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     BOOL quit = has_arg(L"quit") || has_arg(L"stop");
 
     /* Single instance. If another copy is starting up or just exiting, wait a
-     * moment (up to 3 s) until it either shows its window or is gone. */
+     * moment (up to 3 s) until it either shows its window or is gone.
+     * Running it again opens the running copy's settings window. */
     HANDLE mutex = NULL;
     BOOL primary = FALSE;
     for (int i = 0; i < 30 && !primary; i++) {
@@ -573,11 +972,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         if (other) {
             if (quit) {
                 stop_running_instance(other);
-            } else if (MessageBoxW(NULL,
-                       L"WheelLock is already running (see the tray icon).\n\nStop it now?",
-                       APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES) {
-                other = FindWindowW(WND_CLASS, NULL);
-                if (other) stop_running_instance(other);
+            } else {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(other, &pid);
+                if (pid) AllowSetForegroundWindow(pid);   /* let it come to the front */
+                PostMessageW(other, WM_WL_SHOWSET, 0, 0);
             }
             return 0;
         }
@@ -590,6 +989,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     g_mutex = mutex;
 
     SetProcessDPIAware();
+    {
+        HDC sdc = GetDC(NULL);
+        g_dpi = GetDeviceCaps(sdc, LOGPIXELSY);
+        ReleaseDC(NULL, sdc);
+        if (g_dpi <= 0) g_dpi = 96;
+    }
 
     wchar_t logpath[MAX_PATH];
     DWORD loglen = GetEnvironmentVariableW(L"WHEELLOCK_LOG", logpath, MAX_PATH);
@@ -599,19 +1004,33 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         dbg("start");
     }
 
+    INITCOMMONCONTROLSEX icc;
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    BOOL first_run = !config_load(&g_cfg);
+    if (first_run) config_save(&g_cfg);
+
     UINT dbl = GetDoubleClickTime();
     int cx = GetSystemMetrics(SM_CXDOUBLECLK);
     int cy = GetSystemMetrics(SM_CYDOUBLECLK);
     if (cx < 8) cx = 8;             /* a little forgiving for shaky hands */
     if (cy < 8) cy = 8;
     wl_init(&g_state, dbl ? dbl : 500, cx, cy);
+    g_state.toggle_cooldown = TOGGLE_COOLDOWN;
+    g_hook_trigger_right = (int)g_cfg.trigger_right;
+    wl_configure(&g_state, (int)g_cfg.trigger_right, (int)g_cfg.fixed, g_cfg.delay_ms);
 
-    HDC sdc = GetDC(NULL);
-    int dpi = GetDeviceCaps(sdc, LOGPIXELSY);
-    ReleaseDC(NULL, sdc);
-    g_font = CreateFontW(-MulDiv(11, dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+    g_font = CreateFontW(-MulDiv(11, g_dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                          CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    NONCLIENTMETRICSW ncm;
+    ZeroMemory(&ncm, sizeof(ncm));
+    ncm.cbSize = sizeof(ncm);
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
+        g_ui_font = CreateFontIndirectW(&ncm.lfMessageFont);
+    if (!g_ui_font) g_ui_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
 
     for (int i = 0; i < 3; i++) g_icons[i] = make_icon((wl_mode)i);
 
@@ -633,6 +1052,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     oc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
     RegisterClassExW(&oc);
 
+    WNDCLASSEXW sc;
+    ZeroMemory(&sc, sizeof(sc));
+    sc.cbSize = sizeof(sc);
+    sc.lpfnWndProc = settings_proc;
+    sc.hInstance = inst;
+    sc.lpszClassName = SET_CLASS;
+    sc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
+    sc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+    sc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APPICON));
+    sc.hIconSm = g_icons[WL_DOWN_ONLY];
+    RegisterClassExW(&sc);
+
     g_msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
 
     /* hidden top-level window (never shown): receives tray + timer messages */
@@ -649,6 +1080,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     /* let Explorer's "TaskbarCreated" through even if we run as administrator */
     if (g_msg_taskbar_created)
         ChangeWindowMessageFilterEx(g_hwnd, g_msg_taskbar_created, MSGFLT_ALLOW, NULL);
+
+    g_notches = (LONG)g_cfg.notches;
+    HANDLE step_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_step_thread = step_ready ? CreateThread(NULL, 0, step_thread_proc, step_ready, 0, &g_step_tid) : NULL;
+    if (g_step_thread) {
+        HANDLE w[2] = { step_ready, g_step_thread };
+        WaitForMultipleObjects(2, w, FALSE, INFINITE);
+    }
+    if (step_ready) CloseHandle(step_ready);
+    if (!g_step_thread) {
+        MessageBoxW(NULL, L"Could not start WheelLock. It will close.", APP_NAME, MB_ICONERROR);
+        DestroyWindow(g_hwnd);
+        return 1;
+    }
 
     hook_start hs;
     hs.ok = FALSE;
@@ -667,17 +1112,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     }
 
     tray_set(NIM_ADD);
-    osd_show(L"WheelLock is ON \x2014 double right-click to lock scrolling",
+    osd_show(g_cfg.trigger_right ? L"WheelLock is ON \x2014 double right-click to lock scrolling"
+                                 : L"WheelLock is ON \x2014 double left-click to lock scrolling",
              mode_color(WL_NORMAL), 2500);
+    if (first_run) settings_open();
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (g_set && IsDialogMessageW(g_set, &msg)) continue;   /* Tab / Esc */
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
     for (int i = 0; i < 3; i++) if (g_icons[i]) DestroyIcon(g_icons[i]);
     if (g_font) DeleteObject(g_font);
+    if (g_ui_font && g_ui_font != (HFONT)GetStockObject(DEFAULT_GUI_FONT)) DeleteObject(g_ui_font);
     if (g_mutex) CloseHandle(g_mutex);
     return 0;
 }

@@ -14,6 +14,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <psapi.h>
+#include <commctrl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +56,20 @@ static int do_send(int argc, char **argv)
         } else if (!strncmp(a, "ru:", 3)) {
             in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
             in[0].mi.time = (DWORD)strtoul(a + 3, NULL, 10);
+        } else if (!strncmp(a, "ld:", 3) || !strncmp(a, "lu:", 3)) {   /* ld:x,y,t (x<0: here)  lu:t */
+            int x = -1, y = -1; unsigned long t = 0;
+            if (a[1] == 'd') { if (sscanf(a + 3, "%d,%d,%lu", &x, &y, &t) != 3) return 2; }
+            else t = strtoul(a + 3, NULL, 10);
+            int k = 0;
+            if (x >= 0) { mouse_abs(&in[0], x, y); k = 1; n = 2; }
+            in[k].type = INPUT_MOUSE;
+            in[k].mi.dwFlags = a[1] == 'd' ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+            in[k].mi.time = (DWORD)t;
+        } else if (!strncmp(a, "wheelt:", 7)) {                          /* wheelt:delta,time */
+            int d; unsigned long t;
+            if (sscanf(a + 7, "%d,%lu", &d, &t) != 2) return 2;
+            in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_WHEEL;
+            in[0].mi.mouseData = (DWORD)d; in[0].mi.time = (DWORD)t;
         } else if (!strcmp(a, "ld")) {
             in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
         } else if (!strcmp(a, "lu")) {
@@ -68,6 +83,16 @@ static int do_send(int argc, char **argv)
     }
     printf("sent\n");
     return 0;
+}
+
+static BOOL CALLBACK list_set(HWND h, LPARAM lp)
+{
+    wchar_t cls[64]; GetClassNameW(h, cls, 64);
+    if (!lstrcmpW(cls, L"WheelLock_Settings_v1")) {
+        printf("  hwnd=%p visible=%d enabled=%d\n", (void *)h, IsWindowVisible(h), IsWindowEnabled(h));
+        (*(int *)lp)++;
+    }
+    return TRUE;
 }
 
 int main(int argc, char **argv)
@@ -140,6 +165,33 @@ int main(int argc, char **argv)
         BOOL got = fg && GetGUIThreadInfo(GetWindowThreadProcessId(fg, NULL), &gti);
         printf("gti=%d flags=0x%lx owner=%p\n", got, (unsigned long)gti.flags, (void *)gti.hwndMenuOwner);
         if (got && gti.hwndMenuOwner) PostMessageW(gti.hwndMenuOwner, WM_CANCELMODE, 0, 0);
+        return 0;
+    }
+    if (!strcmp(argv[1], "setlist")) { int c = 0; EnumWindows(list_set, (LPARAM)&c); printf("settings_windows=%d\n", c); return 0; }
+    if (!strcmp(argv[1], "settings")) {   /* dump the settings window */
+        HWND sw = FindWindowW(L"WheelLock_Settings_v1", NULL);
+        if (!sw) { printf("settings=none\n"); return 0; }
+        GUITHREADINFO gti; ZeroMemory(&gti, sizeof(gti)); gti.cbSize = sizeof(gti);
+        GetGUIThreadInfo(GetWindowThreadProcessId(sw, NULL), &gti);
+        HWND fg = GetForegroundWindow();
+        RECT wr; GetWindowRect(sw, &wr);
+        printf("settings=1 visible=%d iconic=%d fg=%d focus_id=%d rect=%ld,%ld,%ld,%ld\n", IsWindowVisible(sw), IsIconic(sw),
+               fg == sw, gti.hwndFocus ? GetDlgCtrlID(gti.hwndFocus) : -1, wr.left, wr.top, wr.right, wr.bottom);
+        for (int id = 1; id <= 213; id++) {
+            if (id > 2 && id < 201) continue;              /* 1 = IDOK, 2 = IDCANCEL (Close) */
+            HWND c = GetDlgItem(sw, id);
+            if (!c) continue;
+            wchar_t cls[64]; GetClassNameW(c, cls, 64);
+            wchar_t txt[256] = L""; DWORD_PTR r = 0;
+            SendMessageTimeoutW(c, WM_GETTEXT, 256, (LPARAM)txt, SMTO_ABORTIFHUNG, 1000, &r);
+            RECT cr; GetWindowRect(c, &cr);
+            long val = -1;
+            if (!lstrcmpiW(cls, L"msctls_trackbar32")) SendMessageTimeoutW(c, TBM_GETPOS, 0, 0, SMTO_ABORTIFHUNG, 1000, (PDWORD_PTR)&val);
+            else if (!lstrcmpiW(cls, L"Button")) SendMessageTimeoutW(c, BM_GETCHECK, 0, 0, SMTO_ABORTIFHUNG, 1000, (PDWORD_PTR)&val);
+            char u8[768]; WideCharToMultiByte(CP_UTF8, 0, txt, -1, u8, sizeof(u8), NULL, NULL);
+            printf("id=%d cls=%ls en=%d val=%ld cx=%ld cy=%ld text=%s\n", id, cls, IsWindowEnabled(c), val,
+                   (cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2, u8);
+        }
         return 0;
     }
     if (!strcmp(argv[1], "send")) return do_send(argc - 2, argv + 2);

@@ -7,82 +7,7 @@
 #   PASS = behaviour matches the spec / expectation
 #   FAIL = behaviour violates the spec / expectation
 #   INFO = recorded behaviour with no hard expectation (design choices, Wine-only)
-set -u
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-HERE=$ROOT/tests/agent
-BIN=$HERE/bin
-EXE=${EXE:-$ROOT/dist/WheelLock.exe}
-W=/usr/lib/wine/wine64
-export DISPLAY=${DISPLAY:-:99} WINEDEBUG=-all WINEPREFIX=${WINEPREFIX:-/root/.wine-wl5}
-export XDG_RUNTIME_DIR=/run/user/0 WINESERVER=/usr/lib/wine/wineserver64
-
-mkdir -p "$BIN"
-x86_64-w64-mingw32-gcc -O2 -municode -mwindows -o "$BIN/agent_probe.exe" "$HERE/agent_probe.c" -lshell32 || exit 2
-x86_64-w64-mingw32-gcc -O2 -mconsole -o "$BIN/agent_tool.exe" "$HERE/agent_tool.c" -lpsapi || exit 2
-x86_64-w64-mingw32-gcc -O2 -municode -mwindows -o "$BIN/agent_llmon.exe" "$HERE/agent_llmon.c" -lshell32 || exit 2
-
-LOGDIR=$(mktemp -d /tmp/wlagent.XXXX)
-WLLOG=$LOGDIR/wheellock_debug.log
-PASS=0; FAIL=0; INFO=0
-pass() { echo "  PASS  $1"; PASS=$((PASS+1)); }
-fail() { echo "  FAIL  $1"; [ -n "${2:-}" ] && echo "        got: $(echo "$2" | tr '\n' ' ')"; FAIL=$((FAIL+1)); }
-info() { echo "  INFO  $1"; [ -n "${2:-}" ] && echo "        saw: $(echo "$2" | tr '\n' ' ')"; INFO=$((INFO+1)); }
-check() { if [ "$2" == "$3" ]; then pass "$1"; else fail "$1" "$2"; fi; }   # <desc> <got> <want>
-
-winpath() { echo "Z:${1//\//\\}"; }
-lines()   { wc -l < "$1"; }
-since()   { tail -n +"$(( $2 + 1 ))" "$1" | tr -d '\r' | cut -d' ' -f2- ; }
-# mouse/app-visible events only (no low-level key log, no focus noise)
-mev()     { since "$1" "$2" | grep -E '^(WHEEL|HWHEEL|RDOWN|RUP|RDBL|LDOWN|LUP|LDBL|MDOWN|MUP|XDOWN|XUP|CONTEXTMENU|MENU_|POPUP_|KEYDOWN)' ; }
-esc_inj() { since "$1" "$2" | grep -c '^LLKEY vk=27 down inj=1' ; }
-tool()    { "$W" "$BIN/agent_tool.exe" "$@" 2>/dev/null | tr -d '\r'; }
-gap()     { sleep 0.7; }      # > double-click time, so tests never pair with each other
-
-wl_lpid()    { ps -eo pid=,stat=,args= | awk '$2 !~ /^Z/ && /WheelLock\.exe/ && !/--quit/ && !/awk/ {print $1; exit}'; }
-wl_running() { [ -n "$(wl_lpid)" ]; }
-start_wl() {
-    ( WHEELLOCK_LOG="$(winpath "$WLLOG")" "$W" "$EXE" >/dev/null 2>&1 & )
-    for _ in $(seq 1 60); do tool info | grep -q 'wl=1' && break; sleep 0.1; done
-    sleep 1.0
-}
-stop_wl() { "$W" "$EXE" --quit >/dev/null 2>&1; for _ in $(seq 1 60); do wl_running || break; sleep 0.1; done; }
-refocus() { xdotool mousemove 640 700 click 1; sleep 0.4; }
-
-PL=""
-start_probe() {   # <name> <mode>
-    pkill -f agent_probe.exe; sleep 0.5
-    PL=$LOGDIR/probe_$1.log; rm -f "$PL"
-    ( "$W" "$BIN/agent_probe.exe" "$(winpath "$PL")" "$2" ${3:-} >/dev/null 2>&1 & )
-    for _ in $(seq 1 100); do grep -q READY "$PL" 2>/dev/null && break; sleep 0.1; done
-    sleep 0.5; refocus
-}
-
-# what mode is WheelLock in? (one wheel-up + one wheel-down, see what passes)
-mode_now() {
-    local n; n=$(lines "$PL")
-    xdotool click 4; sleep 0.05; xdotool click 5; sleep 0.5
-    local got; got=$(mev "$PL" "$n" | grep WHEEL | tr '\n' ' ')
-    case "$got" in
-        "WHEEL 120 WHEEL -120 ") echo normal ;;
-        "WHEEL -120 ") echo down ;;
-        "WHEEL 120 ") echo up ;;
-        *) echo "?($got)" ;;
-    esac
-}
-since_start() { awk "BEGIN{printf \"%.1f\", $(date +%s.%N) - $1}"; }
-cancel_seen() { since "$1" "$2" | grep -c '^CANCELMODE' ; }
-wlsince() { tail -n +"$(( $1 + 1 ))" "$WLLOG" | tr -d '\r' | cut -d' ' -f2- ; }   # WheelLock debug log after line N
-reset_normal() { tool cmd 101 >/dev/null; sleep 0.4; refocus; }
-rbtn_state()   { tool keystate | sed -n 's/.*L=\([01]\) R=\([01]\) M=\([01]\).*/L=\1 R=\2 M=\3/p'; }
-dbl_right()    { xdotool click --repeat 2 --delay 120 3; sleep 0.8; }
-
-cleanup() {
-    tool swap 0 >/dev/null 2>&1
-    xdotool keyup ctrl shift alt 2>/dev/null; xdotool mouseup 1 2>/dev/null; xdotool mouseup 3 2>/dev/null
-    "$W" "$EXE" --quit >/dev/null 2>&1
-    pkill -f agent_probe.exe; pkill -f agent_llmon.exe; pkill -f 'WheelLock.exe' 2>/dev/null; true
-}
-trap cleanup EXIT
+source "$(dirname "$0")/agent_lib.sh"
 
 echo "== WheelLock adversarial tests (independent agent) =="
 [ -f "$EXE" ] || { echo "missing $EXE"; exit 2; }
@@ -114,6 +39,7 @@ osd=$(tool info | sed -n 's/.*osd_visible=\([-0-9]*\).*/\1/p')
 check "B4 startup OSD hides by itself (~2.5 s)" "$osd" "0"
 refocus
 check "B5 mode right after start is normal" "$(mode_now)" "normal"
+check "B6 settings window does NOT open at start when a saved config exists" "$(settings_wid)" ""
 gap
 
 # =========================================================================
@@ -157,16 +83,18 @@ reset_normal; gap
 n=$(lines "$PL")
 xdotool mousemove 500 300; xdotool click --repeat 10 --delay 30 3; sleep 0.9
 rd=$(mev "$PL" "$n" | grep -cE '^(RDOWN|RDBL)$'); ru=$(mev "$PL" "$n" | grep -c '^RUP$')
-check "C6 10 right-clicks @30 ms: app sees exactly 5 presses / 5 releases" "$rd/$ru" "5/5"
-check "C6b ...5 toggles -> DOWN" "$(mode_now)" "down"
+check "C6 10 right-clicks (~0.6 s) with 1 s cooldown: 1 switch, app sees 9 presses / 9 releases" "$rd/$ru" "9/9"
+check "C6b ...1 switch -> DOWN" "$(mode_now)" "down"
 check "C6c ...right button not stuck" "$(rbtn_state)" "L=0 R=0 M=0"
 reset_normal; gap
 
 n=$(lines "$PL")
 xdotool mousemove 500 300; xdotool click --repeat 20 --delay 30 3; sleep 0.9
 rd=$(mev "$PL" "$n" | grep -cE '^(RDOWN|RDBL)$'); ru=$(mev "$PL" "$n" | grep -c '^RUP$')
-check "C7 20 right-clicks @30 ms: app sees 10 presses / 10 releases" "$rd/$ru" "10/10"
-check "C7b ...10 toggles -> UP" "$(mode_now)" "up"
+m=$(mode_now); tg=$((20-rd))
+first=$(tail -n +$((n+1)) "$PL" | tr -d '\r' | awk '$2=="RDOWN"{print $1; exit}'); last=$(tail -n +$((n+1)) "$PL" | tr -d '\r' | awk '$2=="RDOWN"||$2=="RDBL"{l=$1} END{print l}')
+want=$([ $((tg % 2)) == 1 ] && echo down || echo up)
+check "C7 20 right-clicks over $((last-first)) ms with 1 s cooldown: 1-2 switches, presses==releases, mode matches switch count" "$([ $tg -ge 1 ] && [ $tg -le 2 ] && echo ok)/$rd/$ru/$m" "ok/$rd/$rd/$want"
 reset_normal; gap
 
 n=$(lines "$PL")
@@ -334,19 +262,11 @@ reset_normal; gap
 # =========================================================================
 echo "-- F. tray menu"
 start_probe tray none
-menu_top() { tool info | sed -n 's/.*menu_rect=[-0-9]*,\([-0-9]*\),.*/\1/p'; }
-menu_left() { tool info | sed -n 's/.*menu_rect=\([-0-9]*\),.*/\1/p'; }
-pick() {   # <offset from menu top>: Normal 38, Down 55, Up 72, Exit 97
-    xdotool mousemove 900 500; tool tray rup >/dev/null; sleep 0.8
-    local t l; t=$(menu_top); l=$(menu_left)
-    [ -z "$t" ] && { echo "nomenu"; return; }
-    xdotool mousemove $((l+60)) $((t+$1)) sleep 0.2 click 1; sleep 0.6; echo ok
-}
-r=$(pick 72); refocus
+r=$(pick $OFF_UP); refocus
 check "F1 tray menu 'Up only' -> UP mode" "$r/$(mode_now)" "ok/up"
 gap; xdotool mousemove 500 300; dbl_right; refocus
 check "F2 then double right-click continues the cycle UP -> DOWN" "$(mode_now)" "down"
-r=$(pick 38); refocus
+r=$(pick $OFF_NORMAL); refocus
 check "F3 tray menu 'Normal' -> normal" "$r/$(mode_now)" "ok/normal"
 gap
 # monitor A is installed BEFORE WheelLock (so it runs AFTER it: sees only what WheelLock passes),
@@ -379,7 +299,8 @@ info "F4d control: SINGLE right-click dismissing the tray menu -> $ks, chain in:
 xdotool mousemove 200 200 click 3; sleep 0.8; refocus
 pkill -f agent_llmon.exe; reset_normal; gap
 tool tray lup >/dev/null; sleep 0.4
-check "F5 tray left-click shows the OSD" "$(tool info | sed -n 's/.*osd_visible=\([-0-9]*\).*/\1/p')" "1"
+check "F5 tray left-click opens Settings (v1.1; was: shows the OSD)" "$([ -n "$(settings_wid)" ] && echo open)" "open"
+xdotool key Escape; sleep 0.4
 sleep 1.5
 xdotool mousemove 900 500; tool tray rup >/dev/null; sleep 0.8
 t0=$(date +%s%N); stop_wl; t1=$(date +%s%N)
@@ -392,15 +313,15 @@ gap
 echo "-- G. lifecycle"
 start_wl; refocus
 ( "$W" "$EXE" >/dev/null 2>&1 & ); sleep 2.5
-wid=$(xdotool search --onlyvisible --name '^WheelLock$' 2>/dev/null | head -1)
-if [ -n "$wid" ]; then
-    xdotool windowactivate --sync "$wid" 2>/dev/null; xdotool key --window "$wid" Tab; sleep 0.2; xdotool key --window "$wid" Return; sleep 1.5
-    wl_running && pass "G1 second launch -> 'No' keeps it running" || fail "G1 second launch -> No" "stopped"
+wid=$(settings_wid); dlg=$(xdotool search --onlyvisible --name '^WheelLock$' 2>/dev/null | head -1)
+if [ -n "$wid" ] && [ -z "$dlg" ]; then
+    pass "G1 second launch opens Settings in the running copy (no 'Stop it?' box)"
+    xdotool key Escape; sleep 0.5
     for _ in $(seq 1 50); do n2=$(ps -eo stat=,args= | awk '$1 !~ /^Z/ && /WheelLock\.exe/ && !/awk/' | wc -l); [ "$n2" -le 1 ] && break; sleep 0.1; done
     check "G1b ...and only one WheelLock process left" "$n2" "1"
     refocus; xdotool mousemove 500 300; dbl_right; refocus
     check "G1c ...original still works (double right-click -> DOWN)" "$(mode_now)" "down"
-else fail "G1 second-instance dialog" "not found"; fi
+else fail "G1 second launch -> settings" "settings=${wid:-none} dialog=${dlg:-none}"; xdotool key Escape; fi
 stop_wl; gap
 
 for a in /quit -STOP --Quit; do
@@ -447,13 +368,13 @@ for v in "" "/f"; do
 done
 
 start_wl; refocus; tool cmd 102 >/dev/null; sleep 0.4; refocus
-r=$(pick 97); for _ in $(seq 1 50); do wl_running || break; sleep 0.1; done
+r=$(pick $OFF_EXIT); for _ in $(seq 1 50); do wl_running || break; sleep 0.1; done
 wl_running && fail "G8 tray menu 'Exit' stops it" "$r running" || pass "G8 tray menu 'Exit' (from DOWN mode) stops it"
 refocus; check "G8b ...hook gone, mouse normal after Exit" "$(mode_now)" "normal"
 gap
 start_wl; refocus
 xdotool mousemove 900 500; tool tray rup >/dev/null; sleep 0.8; t=$(menu_top); l=$(menu_left)
-xdotool mousemove $((l+60)) $((t+97)) sleep 0.2 click 1; ( WHEELLOCK_LOG="$(winpath "$WLLOG")" "$W" "$EXE" >/dev/null 2>&1 & ); sleep 5
+xdotool mousemove $((l+60)) $((t+$OFF_EXIT)) sleep 0.2 click 1; ( WHEELLOCK_LOG="$(winpath "$WLLOG")" "$W" "$EXE" >/dev/null 2>&1 & ); sleep 5
 dlg=$(xdotool search --onlyvisible --name '^WheelLock$' 2>/dev/null | head -1)
 cntp=$(ps -eo stat=,args= | awk '$1 !~ /^Z/ && /WheelLock\.exe/ && !/awk/' | wc -l)
 if [ -z "$dlg" ] && [ "$cntp" == 1 ] && tool info | grep -q 'wl=1'; then info "G9a relaunch ~0.2 s after tray Exit: new instance started"
@@ -461,7 +382,7 @@ else info "G9a relaunch ~0.2 s after tray Exit hit the old window during Wine's 
      [ -n "$dlg" ] && { xdotool key --window "$dlg" Tab; sleep 0.2; xdotool key --window "$dlg" Return; sleep 2.5; }; fi
 stop_wl; sleep 0.5; start_wl; refocus
 xdotool mousemove 900 500; tool tray rup >/dev/null; sleep 0.8; t=$(menu_top); l=$(menu_left)
-xdotool mousemove $((l+60)) $((t+97)) sleep 0.2 click 1; sleep 2.3; ( WHEELLOCK_LOG="$(winpath "$WLLOG")" "$W" "$EXE" >/dev/null 2>&1 & ); sleep 5
+xdotool mousemove $((l+60)) $((t+$OFF_EXIT)) sleep 0.2 click 1; sleep 2.3; ( WHEELLOCK_LOG="$(winpath "$WLLOG")" "$W" "$EXE" >/dev/null 2>&1 & ); sleep 5
 dlg=$(xdotool search --onlyvisible --name '^WheelLock$' 2>/dev/null | head -1)
 cntp=$(ps -eo stat=,args= | awk '$1 !~ /^Z/ && /WheelLock\.exe/ && !/awk/' | wc -l)
 if [ -z "$dlg" ] && [ "$cntp" == 1 ] && tool info | grep -q 'wl=1'; then pass "G9 relaunch 2.3 s after tray Exit (old process still finishing): new instance starts, no dialog"
@@ -511,18 +432,18 @@ c0=$(cpu); sleep 10; c1=$(cpu)
 r0=$(rss)
 xdotool mousemove 500 300
 t0=$(date +%s%N); xdotool click --repeat 1500 --delay 2 4; xdotool click --repeat 1500 --delay 2 5; t1=$(date +%s%N)
-args=(); for i in $(seq 1 200); do args+=(rd:-1,-1,0 ru:0 rd:-1,-1,0 ru:0); done
-n=$(lines "$PL"); tool send "${args[@]}" >/dev/null; sleep 1.5
+TT=$(( $(tail -1 "$PL" | tr -d '\r' | cut -d' ' -f1) + 300000 ))
+mkpairs() { args=(); for i in $(seq 0 199); do local b=$((TT + i*1100)); args+=(rd:-1,-1,$b ru:$((b+20)) rd:-1,-1,$((b+100)) ru:$((b+120))); done; TT=$((TT + 200*1100)); }
+mkpairs; n=$(lines "$PL"); tool send "${args[@]}" >/dev/null; sleep 1.5
 c2=$(cpu)
 rd=$(mev "$PL" "$n" | grep -cE '^(RDOWN|RDBL)$')
 refocus; m=$(mode_now)
-check "H2 200 rapid double right-clicks: app saw 200 clicks, 200 toggles -> UP" "$rd/$m" "200/up"
+check "H2 200 double right-clicks (event times 1.1 s apart, sent fast): app saw 200 clicks, 200 switches -> UP" "$rd/$m" "200/up"
 sleep 2; r1=$(rss)
 d=$((r1-r0))
 [ $d -lt 2048 ] && pass "H3 RSS after 3000 wheel events + 200 toggles: ${r0} -> ${r1} kB (delta ${d} kB)" || fail "H3 memory growth" "${r0} -> ${r1} kB"
 info "H4 CPU used by WheelLock during the 3000-event wheel flood + 200 toggles" "$((c2-c1)) ticks (1 tick = 10 ms)"
-args=(); for i in $(seq 1 200); do args+=(rd:-1,-1,0 ru:0 rd:-1,-1,0 ru:0); done
-tool send "${args[@]}" >/dev/null; sleep 2; r2=$(rss)
+mkpairs; tool send "${args[@]}" >/dev/null; sleep 2; r2=$(rss)
 info "H5 RSS after another 200 toggles (looking for linear growth)" "${r1} -> ${r2} kB"
 reset_normal; gap
 
